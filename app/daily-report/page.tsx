@@ -200,7 +200,7 @@ export default function DailyReportSection() {
             {headers:{authToken, lang:'VN', langType:'VN'}}
         );
         axios.post(
-            "https://jmsgw.jtexpress.vn/businessindicator/bigdataReport/detail/bus_op_arrival_monitor_sum",
+            "https://jmsgw.jtexpress.vn/businessindicator/bigdataReport/detail/bus_op_arrival_monitor_sum_d",
             {current:1, size:20, startTime, endTime, typeType:"day", dimensionType:336, countryId:"1"},
             {headers:{authToken, lang:'VN', langType:'VN'}}
         ).then((r:any) => setArrivalNum(r.data.data.records[0].arrivalNum));
@@ -308,7 +308,7 @@ export default function DailyReportSection() {
 
         Promise.all([
             axios.post(
-                "https://jmsgw.jtexpress.vn/businessindicator/bigdataReport/detail/bus_op_arrival_monitor_detail",
+                "https://jmsgw.jtexpress.vn/businessindicator/bigdataReport/detail/bus_op_arrival_monitor_detail_d",
                 {current:1,size:arrivalNum,startTime,endTime,JumpType:"arrivalNum",arrivalSationCode:siteCode,countryId:"1",dateType:2},
                 {headers:{authToken, lang:'VN', langType:'VN'}}
             ).then((r:any) => setBusOpArrival(r.data.data.records.map((x:any) => x.billCode))),
