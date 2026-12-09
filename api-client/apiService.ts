@@ -40,6 +40,31 @@ export type ProgressCallback = (done: number, total: number) => void;
 // Các vòng gọi lại cho mã bị thiếu: batch nhỏ dần, vòng cuối gọi từng mã một
 const STATUS_RETRY_ROUNDS = [20, 10, 5, 1];
 
+// ─── API chỉ cho phân trang tối đa 10.000 bản ghi / 1 truy vấn ──────────────
+// → chia khoảng thời gian thành nhiều cửa sổ nhỏ, mỗi cửa sổ < 10.000 đơn.
+const MAX_WINDOW_RECORDS = 10000;
+const MIN_SPLIT_SECONDS  = 60; // cửa sổ nhỏ hơn mức này thì không chia nữa
+
+export interface TimeWindow {
+    timeStart: string; // 'YYYY-MM-DD HH:mm:ss'
+    timeEnd: string;
+    count: number;
+}
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+function formatDateTime(d: Date): string {
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ` +
+        `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+function parseDateTime(s: string): Date {
+    const [datePart, timePart] = s.split(' ');
+    const [y, m, d] = datePart.split('-').map(Number);
+    const [hh, mm, ss] = timePart.split(':').map(Number);
+    return new Date(y, m - 1, d, hh, mm, ss);
+}
+
 export class ApiService {
     private authToken: string;
 
@@ -74,16 +99,16 @@ export class ApiService {
         return params;
     }
 
-    // Get sum data to determine total number of bills
-    async getSumData(startTime: string, endTime: string, agentCode: string): Promise<number> {
+    // Đếm số đơn trong 1 khoảng thời gian chính xác tới giây
+    private async getSumDataRange(timeStart: string, timeEnd: string, agentCode: string): Promise<number> {
         const formParams = this.buildFormParams({
             current: 1,
             size: 20,
             pickFinanceCode: agentCode,
-            timeStart: `${startTime} 00:00:00`,
-            timeEnd: `${endTime} 23:59:59`,
-            inputTimeStart: `${startTime} 00:00:00`,
-            inputTimeEnd: `${endTime} 23:59:59`,
+            timeStart,
+            timeEnd,
+            inputTimeStart: timeStart,
+            inputTimeEnd: timeEnd,
             searchTimeType: 1,
             waybillNos: "",
             customerCodes: "",
@@ -95,67 +120,97 @@ export class ApiService {
                 timeout: API_CONFIG.REQUEST_TIMEOUT
             });
         });
-        return response.data.data;
+        return Number(response.data?.data) || 0;
     }
 
-    // Get all bills data — API giới hạn cứng 100 bản ghi/lần gọi (tham số `size`),
-    // nên phải chia trang: current = 1, 2, 3, ..., totalPages rồi gộp lại.
+    // Giữ lại để tương thích code cũ
+    async getSumData(startTime: string, endTime: string, agentCode: string): Promise<number> {
+        return this.getSumDataRange(`${startTime} 00:00:00`, `${endTime} 23:59:59`, agentCode);
+    }
+
+    // Chia khoảng thời gian thành các cửa sổ, mỗi cửa sổ < 10.000 đơn
+    private async planWindows(timeStart: string, timeEnd: string, agentCode: string): Promise<TimeWindow[]> {
+        const count = await this.getSumDataRange(timeStart, timeEnd, agentCode);
+        if (count === 0) return [];
+
+        const s = parseDateTime(timeStart);
+        const e = parseDateTime(timeEnd);
+        const spanSec = Math.floor((e.getTime() - s.getTime()) / 1000);
+
+        // >= MAX: có thể API đã bị cắt ở 10.000 nên coi như chưa đủ, phải chia tiếp
+        if (count < MAX_WINDOW_RECORDS || spanSec <= MIN_SPLIT_SECONDS) {
+            if (count >= MAX_WINDOW_RECORDS) {
+                console.warn(`Cửa sổ ${timeStart} → ${timeEnd} có ${count} đơn nhưng không chia nhỏ hơn được nữa`);
+            }
+            return [{ timeStart, timeEnd, count }];
+        }
+
+        const mid        = new Date(s.getTime() + Math.floor(spanSec / 2) * 1000);
+        const rightStart = new Date(mid.getTime() + 1000);
+
+        console.log(`Cửa sổ ${timeStart} → ${timeEnd} có ${count} đơn, chia đôi tại ${formatDateTime(mid)}`);
+        const left  = await this.planWindows(timeStart, formatDateTime(mid), agentCode);
+        const right = await this.planWindows(formatDateTime(rightStart), timeEnd, agentCode);
+        return [...left, ...right];
+    }
+
+    // Lấy toàn bộ đơn của các cửa sổ thời gian (mỗi cửa sổ < 10.000 đơn nên phân trang an toàn).
+    // API giới hạn cứng 100 bản ghi/lần gọi (tham số `size`) nên phải chia trang.
     async getAllBills(
-        takingTotal: number,
-        startTime: string,
-        endTime: string,
+        windows: TimeWindow[],
         agentCode: string,
         onProgress?: (fetched: number) => void
     ): Promise<BillData[]> {
         const PAGE_SIZE = 100;
-        const totalPages = Math.max(1, Math.ceil(takingTotal / PAGE_SIZE));
-
-        const fetchPage = async (page: number): Promise<BillData[]> => {
-            const formParams = this.buildFormParams({
-                current: page,
-                size: PAGE_SIZE,
-                pickFinanceCode: agentCode,
-                timeStart: `${startTime} 00:00:00`,
-                timeEnd: `${endTime} 23:59:59`,
-                inputTimeStart: `${startTime} 00:00:00`,
-                inputTimeEnd: `${endTime} 23:59:59`,
-                waybillNos: "",
-                customerCodes: "",
-            });
-
-            const response = await retryApiCall(async () => {
-                return await axios.post(API_ENDPOINTS.DETAIL_DATA, formParams, {
-                    headers: this.getFormHeaders(),
-                    timeout: API_CONFIG.REQUEST_TIMEOUT
-                });
-            });
-
-            return response.data?.data || [];
-        };
-
-        // Gọi tuần tự từng trang để tránh bị rate-limit.
-        // CHỈ dừng khi trang rỗng (trang ít hơn PAGE_SIZE chưa chắc là trang cuối).
         const allBills: BillData[] = [];
         const seen = new Set<string>();
-        const maxPages = totalPages + 2;
-        for (let page = 1; page <= maxPages; page++) {
-            const pageData = await fetchPage(page);
-            if (pageData.length === 0) break;
 
-            for (const bill of pageData) {
-                const key = bill.waybillNo;
-                if (key && seen.has(key)) continue;
-                if (key) seen.add(key);
-                allBills.push(bill);
-            }
-            onProgress?.(allBills.length);
+        for (const win of windows) {
+            const fetchPage = async (page: number): Promise<BillData[]> => {
+                const formParams = this.buildFormParams({
+                    current: page,
+                    size: PAGE_SIZE,
+                    pickFinanceCode: agentCode,
+                    timeStart: win.timeStart,
+                    timeEnd: win.timeEnd,
+                    inputTimeStart: win.timeStart,
+                    inputTimeEnd: win.timeEnd,
+                    waybillNos: "",
+                    customerCodes: "",
+                });
 
-            if (pageData.length < PAGE_SIZE) {
-                console.warn(`getAllBills: trang ${page} chỉ có ${pageData.length}/${PAGE_SIZE} bản ghi`);
+                const response = await retryApiCall(async () => {
+                    return await axios.post(API_ENDPOINTS.DETAIL_DATA, formParams, {
+                        headers: this.getFormHeaders(),
+                        timeout: API_CONFIG.REQUEST_TIMEOUT
+                    });
+                });
+
+                return response.data?.data || [];
+            };
+
+            // Gọi tuần tự từng trang để tránh bị rate-limit.
+            // CHỈ dừng khi trang rỗng (trang ít hơn PAGE_SIZE chưa chắc là trang cuối).
+            const maxPages = Math.ceil(win.count / PAGE_SIZE) + 2;
+            for (let page = 1; page <= maxPages; page++) {
+                const pageData = await fetchPage(page);
+                if (pageData.length === 0) break;
+
+                for (const bill of pageData) {
+                    const key = bill.waybillNo;
+                    if (key && seen.has(key)) continue;
+                    if (key) seen.add(key);
+                    allBills.push(bill);
+                }
+                onProgress?.(allBills.length);
+
+                if (pageData.length < PAGE_SIZE) {
+                    console.warn(`getAllBills: cửa sổ ${win.timeStart} trang ${page} chỉ có ${pageData.length}/${PAGE_SIZE} bản ghi`);
+                }
             }
         }
 
-        console.log(`getAllBills: fetched ${allBills.length}/${takingTotal} bills (dự kiến ${totalPages} trang)`);
+        console.log(`getAllBills: fetched ${allBills.length} bills từ ${windows.length} cửa sổ thời gian`);
         return allBills;
     }
 
@@ -355,10 +410,11 @@ export class ApiService {
         billsWithTerminalCodes: BillWithTerminalCode[];
     }> {
         try {
-            // Step 1: Get total count
-            console.log('Step 1: Getting total count...');
-            const takingTotal = await this.getSumData(startTime, endTime, agentCode);
-            console.log('Total bills to process:', takingTotal);
+            // Step 1: Chia khoảng thời gian thành các cửa sổ < 10.000 đơn
+            console.log('Step 1: Planning time windows...');
+            const windows = await this.planWindows(`${startTime} 00:00:00`, `${endTime} 23:59:59`, agentCode);
+            const takingTotal = windows.reduce((sum, w) => sum + w.count, 0);
+            console.log(`Total bills to process: ${takingTotal} (${windows.length} windows)`);
 
             const totalUnits = Math.max(takingTotal, 1) * 3;
             let doneUnits = 0;
@@ -366,7 +422,7 @@ export class ApiService {
 
             // Step 2: Get all bills
             console.log('Step 2: Getting all bills...');
-            const allBills = await this.getAllBills(takingTotal, startTime, endTime, agentCode, (fetched) => {
+            const allBills = await this.getAllBills(windows, agentCode, (fetched) => {
                 onProgress?.(fetched, totalUnits);
             });
             doneUnits = allBills.length;
