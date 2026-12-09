@@ -84,15 +84,14 @@ export const API_CONFIG = {
     REQUEST_TIMEOUT: 10000,
     BATCH_DELAY: 200,
     MAX_RETRIES: 3,
-    RETRY_DELAY: 1000
-} as const;
+    RETRY_DELAY: 1000,
 
-// Token storage keys to search for
-export const TOKEN_KEYS = [
-    'authToken', 'token', 'access_token', 'accessToken',
-    'jwt', 'jwtToken', 'authorization', 'auth',
-    'user_token', 'session_token', 'YL_TOKEN'
-] as const;
+    // Riêng cho STATUS_DATA (API này chậm khi gửi nhiều mã)
+    STATUS_BATCH_SIZE: 100,        // số mã / 1 request
+    STATUS_CONCURRENT_BATCH: 10,   // số request chạy song song
+    STATUS_TIMEOUT: 60000,         // 60s
+    STATUS_MIN_SPLIT_SIZE: 25      // lỗi thì chia đôi, tới mức này thì thôi
+} as const;
 
 // Items per page options
 export const ITEMS_PER_PAGE_OPTIONS = [50, 100, 200, 500] as const;

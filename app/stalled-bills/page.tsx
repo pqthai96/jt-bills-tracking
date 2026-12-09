@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
     Copy, Search, Filter, RotateCcw, Package,
@@ -9,7 +9,6 @@ import {
 } from 'lucide-react';
 
 import {
-    SCAN_TYPE_OPTIONS,
     ITEMS_PER_PAGE_OPTIONS,
     DEFAULT_ITEMS_PER_PAGE,
     DEFAULT_PAGE,
@@ -65,6 +64,21 @@ const FontLoader = () => (
 // ─── Constants cho tính năng mới ────────────────────────────────────────────
 const MAX_RANGE_DAYS = 7;
 
+// ─── Bộ lọc loại quét: lấy động từ dữ liệu thật ──────────────────────────────
+// NO_STATUS_SCAN_TYPE: đơn không lấy được status từ API
+// UNKNOWN_SCAN_TYPE:   đơn có status nhưng scanTypeName rỗng
+const NO_STATUS_SCAN_TYPE = "Chưa có trạng thái";
+const UNKNOWN_SCAN_TYPE   = "Không rõ";
+
+// Nhãn loại quét của 1 đơn (mỗi đơn luôn thuộc đúng 1 nhãn).
+// Có bản dịch thì hiện bản dịch, chưa có thì hiện nguyên giá trị API trả về.
+function getFilterScanType(bill: BillWithStatus): string {
+    if (bill.statusMissing) return NO_STATUS_SCAN_TYPE;
+    const raw = (bill.scanTypeName || '').trim();
+    if (!raw) return UNKNOWN_SCAN_TYPE;
+    return translateScanType(raw) || raw;
+}
+
 // ─── Helper: phân loại đơn truyền thống / đơn sàn theo tiền tố mã vận đơn ───
 function isTraditionalOrder(billCode: string): boolean {
     const prefix = (billCode || '').substring(0, 2);
@@ -72,8 +86,6 @@ function isTraditionalOrder(billCode: string): boolean {
 }
 
 // ─── Helper: giới hạn khoảng ngày tối đa MAX_RANGE_DAYS ngày ────────────────
-// Trả về { end, wasClamped } — nếu khoảng cách start→end > MAX_RANGE_DAYS thì
-// tự động kéo end về đúng start + MAX_RANGE_DAYS ngày.
 function clampDateRange(start: string, end: string): { end: string; wasClamped: boolean } {
     const startD = new Date(start);
     const endD = new Date(end);
@@ -114,7 +126,7 @@ interface LoadProgress {
 
 // ─── Progress bar tải dữ liệu ────────────────────────────────────────────────
 function LoadProgressBar({ progress, elapsedMs }: { progress: LoadProgress; elapsedMs: number }) {
-    const pct = progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0;
+    const pct = progress.total > 0 ? Math.min(100, Math.round((progress.done / progress.total) * 100)) : 0;
 
     return (
         <div className="bg-white rounded-2xl border border-violet-200 shadow-sm p-5 animate-fade-in">
@@ -153,6 +165,7 @@ function Page() {
     const [endTime, setEndTime]                 = useState<string>((new Date()).toISOString().split('T')[0]);
     const [dateError, setDateError]             = useState<string>('');
     const [rangeClampNotice, setRangeClampNotice] = useState<string>('');
+    const [loadError, setLoadError]             = useState<string>('');
     const [allBills, setAllBills]               = useState<BillData[]>([]);
     const [allBillsWithStatus, setAllBillsWithStatus] = useState<BillWithStatus[]>([]);
     const [filteredBills, setFilteredBills]     = useState<BillWithStatus[]>([]);
@@ -176,6 +189,22 @@ function Page() {
     const [fetchDurationMs, setFetchDurationMs] = useState<number | null>(null);
     const [loadProgress, setLoadProgress] = useState<LoadProgress | null>(null);
     const timerIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+    // ── Danh sách loại quét lấy động từ dữ liệu + số đơn mỗi loại ──
+    const { scanTypeCounts, availableScanTypes } = useMemo(() => {
+        const counts: Record<string, number> = {};
+        allBillsWithStatus.forEach(i => {
+            const k = getFilterScanType(i);
+            counts[k] = (counts[k] || 0) + 1;
+        });
+        // Nhiều đơn nhất lên trước; "Chưa có trạng thái" luôn xuống cuối
+        const types = Object.keys(counts).sort((a, b) => {
+            if (a === NO_STATUS_SCAN_TYPE) return 1;
+            if (b === NO_STATUS_SCAN_TYPE) return -1;
+            return counts[b] - counts[a];
+        });
+        return { scanTypeCounts: counts, availableScanTypes: types };
+    }, [allBillsWithStatus]);
 
     const totalPages   = Math.ceil(filteredBills.length / itemsPerPage);
     const startIndex   = (currentPage - 1) * itemsPerPage;
@@ -241,6 +270,7 @@ function Page() {
         if (!validation.isValid) { setDateError(validation.error); return; }
 
         setLoading(true);
+        setLoadError('');
         setFetchDurationMs(null);
         setElapsedMs(0);
         setLoadProgress(null);
@@ -256,7 +286,11 @@ function Page() {
             });
             setAllBills(data.allBills);
             setAllBillsWithStatus(data.billsWithStatus);
-        } catch { setAllBills([]); setAllBillsWithStatus([]); }
+        } catch {
+            setAllBills([]);
+            setAllBillsWithStatus([]);
+            setLoadError('Không tải được dữ liệu. Vui lòng bấm "Lấy dữ liệu" để thử lại.');
+        }
         finally  {
             if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
             setFetchDurationMs(Date.now() - startedAt);
@@ -283,10 +317,10 @@ function Page() {
 
     const handleScanTypeChange = (t: string, c: boolean) =>
         setSelectedScanTypes(prev => c ? [...prev, t] : prev.filter(x => x !== t));
-    const selectAllScanTypes   = () => setSelectedScanTypes([...SCAN_TYPE_OPTIONS]);
+    const selectAllScanTypes   = () => setSelectedScanTypes([...availableScanTypes]);
     const deselectAllScanTypes = () => setSelectedScanTypes([]);
     const clearFilters = () => {
-        setSelectedScanTypes([...SCAN_TYPE_OPTIONS]);
+        setSelectedScanTypes([...availableScanTypes]);
         setStoppedDays(0);
         setShowTraditional(true);
         setShowEcommerce(true);
@@ -298,10 +332,10 @@ function Page() {
             await new Promise(r => setTimeout(r, 100));
             let f = [...allBillsWithStatus];
             if (selectedScanTypes.length > 0)
-                f = f.filter(i => selectedScanTypes.includes(translateScanType(i.scanTypeName)));
+                f = f.filter(i => selectedScanTypes.includes(getFilterScanType(i)));
             else f = [];
             if (stoppedDays > 0)
-                f = f.filter(i => calculateStoppedDays(i.scanTime) >= stoppedDays);
+                f = f.filter(i => !i.statusMissing && calculateStoppedDays(i.scanTime) >= stoppedDays);
             // Filter đơn truyền thống / đơn sàn
             f = f.filter(i => {
                 const trad = isTraditionalOrder(i.billCode);
@@ -315,10 +349,11 @@ function Page() {
         apply();
     }, [allBillsWithStatus, selectedScanTypes, stoppedDays, showTraditional, showEcommerce]);
 
+    // Mỗi lần tải dữ liệu mới: chọn TẤT CẢ loại quét có trong dữ liệu
+    // để chắc chắn không đơn nào bị ẩn mặc định.
     useEffect(() => {
-        if (allBillsWithStatus.length > 0 && selectedScanTypes.length === 0)
-            setSelectedScanTypes([...SCAN_TYPE_OPTIONS]);
-    }, [allBillsWithStatus]);
+        if (availableScanTypes.length > 0) setSelectedScanTypes([...availableScanTypes]);
+    }, [availableScanTypes]);
 
     const goToPage     = (p: number) => setCurrentPage(Math.max(1, Math.min(p, totalPages)));
     const goToPrevPage = () => { if (currentPage > 1) setCurrentPage(c => c - 1); };
@@ -328,6 +363,7 @@ function Page() {
 
     const traditionalCount = allBillsWithStatus.filter(i => isTraditionalOrder(i.billCode)).length;
     const ecommerceCount   = allBillsWithStatus.length - traditionalCount;
+    const missingStatusCount = allBillsWithStatus.filter(i => i.statusMissing).length;
 
     return (
         <>
@@ -357,7 +393,7 @@ function Page() {
                         {hasData && (
                             <div className="flex items-center gap-2">
                                 <span className="text-xs font-semibold text-slate-500 bg-slate-100 border border-slate-200 px-2.5 py-1 rounded-full">
-                                    {filteredBills.length} / {allBills.length} đơn
+                                    {filteredBills.length} / {allBillsWithStatus.length} đơn
                                 </span>
                                 {filterLoading && <div className="w-3.5 h-3.5 border-2 border-slate-200 border-t-blue-500 rounded-full animate-spin" />}
                             </div>
@@ -377,8 +413,6 @@ function Page() {
                             </span>
                         </div>
                         <div className="p-6">
-                            {/* items-end: 3 cột luôn thẳng hàng ở đáy, không bị lệch khi cột giữa
-                                hiện thông báo lỗi (thông báo lỗi được đặt absolute bên dưới, xem cột 2) */}
                             <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-end">
                                 <div>
                                     <label className="block text-xs font-bold text-slate-500 uppercase tracking-wide mb-1.5">Ngày bắt đầu</label>
@@ -393,8 +427,6 @@ function Page() {
                                            onChange={e => handleEndDateChange(e.target.value)}
                                            className={`w-full border rounded-xl px-4 py-2.5 text-sm text-slate-700 bg-slate-50 focus:outline-none focus:ring-2 focus:ring-blue-400/40 focus:border-blue-400 transition-all ${dateError ? 'border-red-300 bg-red-50' : 'border-slate-200'}`}
                                     />
-                                    {/* absolute: không chiếm chỗ trong layout -> không kéo giãn hàng grid,
-                                        nhờ đó nút "Lấy dữ liệu" ở cột 3 không bị đẩy xuống khi có lỗi */}
                                     {dateError && (
                                         <p className="absolute top-full left-0 mt-1.5 flex items-center gap-1 text-xs text-red-500 whitespace-nowrap">
                                             <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />{dateError}
@@ -421,6 +453,12 @@ function Page() {
                                     Lần tải gần nhất mất {formatElapsed(fetchDurationMs)}
                                 </p>
                             )}
+                            {!loading && loadError && (
+                                <p className="flex items-center gap-1.5 text-xs text-red-500 font-medium mt-3">
+                                    <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />
+                                    {loadError}
+                                </p>
+                            )}
                         </div>
                     </div>
 
@@ -437,15 +475,26 @@ function Page() {
                         )
                     )}
 
+                    {/* ── Cảnh báo: có đơn chưa lấy được status ── */}
+                    {!loading && missingStatusCount > 0 && (
+                        <div className="bg-amber-50 border border-amber-200 rounded-xl px-5 py-3 flex items-center gap-2 text-sm text-amber-700 animate-fade-in">
+                            <AlertCircle className="w-4 h-4 flex-shrink-0" />
+                            <span>
+                                Có <b>{missingStatusCount}</b> đơn chưa lấy được trạng thái từ hệ thống (vẫn hiển thị trong bảng,
+                                nhóm "{NO_STATUS_SCAN_TYPE}"). Bấm "Lấy dữ liệu" lại để thử tải bổ sung.
+                            </span>
+                        </div>
+                    )}
+
                     {/* ── Stats ── */}
                     {allBills.length > 0 && hasData && (
                         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
                             {[
-                                { label: "Tổng đơn hàng", value: allBills.length,        icon: Package,      color: "bg-blue-50 border-blue-100 text-blue-600",    iconColor: "text-blue-400" },
+                                { label: "Tổng đơn hàng", value: allBillsWithStatus.length, icon: Package,      color: "bg-blue-50 border-blue-100 text-blue-600",    iconColor: "text-blue-400" },
                                 { label: "Sau lọc",        value: filteredBills.length,   icon: CheckCircle,  color: "bg-emerald-50 border-emerald-100 text-emerald-600", iconColor: "text-emerald-400" },
                                 { label: "Trang hiện tại", value: `${currentPage}/${totalPages}`, icon: Filter, color: "bg-violet-50 border-violet-100 text-violet-600", iconColor: "text-violet-400" },
                                 { label: "Dừng hành trình",
-                                    value: stoppedDays > 0 ? filteredBills.filter(i => calculateStoppedDays(i.scanTime) >= stoppedDays).length : 0,
+                                    value: stoppedDays > 0 ? filteredBills.filter(i => !i.statusMissing && calculateStoppedDays(i.scanTime) >= stoppedDays).length : 0,
                                     icon: AlertCircle, color: "bg-orange-50 border-orange-100 text-orange-600", iconColor: "text-orange-400" },
                             ].map(({ label, value, icon: Icon, color, iconColor }) => (
                                 <div key={label} className={`rounded-xl border p-4 flex items-center justify-between ${color}`}>
@@ -516,7 +565,7 @@ function Page() {
                                     </div>
                                 </div>
 
-                                {/* Scan type */}
+                                {/* Scan type (động theo dữ liệu) */}
                                 <div className="bg-blue-50 border border-blue-100 rounded-xl p-5">
                                     <div className="flex items-center justify-between mb-4">
                                         <div className="flex items-center gap-2">
@@ -536,26 +585,28 @@ function Page() {
                                         </div>
                                     </div>
                                     <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2">
-                                        {SCAN_TYPE_OPTIONS.map(scanType => (
+                                        {availableScanTypes.map(scanType => (
                                             <label key={scanType} className="flex items-center gap-2 px-3 py-2 bg-white rounded-lg border border-blue-100 hover:border-blue-300 cursor-pointer transition-all">
                                                 <input type="checkbox"
                                                        checked={selectedScanTypes.includes(scanType)}
                                                        onChange={e => handleScanTypeChange(scanType, e.target.checked)}
                                                        className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                                                 />
-                                                <span className="text-xs text-slate-700 select-none">{scanType}</span>
+                                                <span className="text-xs text-slate-700 select-none">
+                                                    {scanType} <span className="text-slate-400">({scanTypeCounts[scanType] || 0})</span>
+                                                </span>
                                             </label>
                                         ))}
                                     </div>
                                     <p className="text-xs text-blue-600 font-semibold mt-3">
-                                        Hiển thị: {selectedScanTypes.length}/{SCAN_TYPE_OPTIONS.length} loại quét
+                                        Hiển thị: {selectedScanTypes.length}/{availableScanTypes.length} loại quét
                                     </p>
                                 </div>
                             </div>
                         </div>
                     )}
 
-                    {/* ── Pagination top / Hiển thị (chứa nút copy mã vận đơn) ── */}
+                    {/* ── Pagination top / Hiển thị ── */}
                     {filteredBills.length > 0 && (
                         <div className="bg-white rounded-2xl border border-slate-200 shadow-sm px-6 py-4 flex flex-col lg:flex-row items-center justify-between gap-3">
                             <div className="flex items-center gap-3">
@@ -606,13 +657,15 @@ function Page() {
                                     </thead>
                                     <tbody className="divide-y divide-slate-100">
                                     {currentBills.map((item, index) => {
-                                        const daysStopped    = calculateStoppedDays(item.scanTime);
+                                        const noStatus       = !!item.statusMissing;
+                                        const daysStopped    = noStatus ? 0 : calculateStoppedDays(item.scanTime);
                                         const statusColor    = getStatusColor(daysStopped);
-                                        const translatedType = translateScanType(item.scanTypeName);
-                                        const scanTypeColor  = getScanTypeColor(translatedType);
+                                        // Dùng cùng nhãn với bộ lọc để bảng và bộ lọc luôn khớp nhau
+                                        const translatedType = getFilterScanType(item);
+                                        const scanTypeColor  = noStatus ? 'bg-slate-100 text-slate-500' : getScanTypeColor(translatedType);
 
                                         return (
-                                            <tr key={index} className="hover:bg-slate-50/80 transition-colors">
+                                            <tr key={`${item.billCode}-${startIndex + index}`} className="hover:bg-slate-50/80 transition-colors">
                                                 <td className="px-5 py-3.5">
                                                     <div className="flex items-center gap-2">
                                                         <span className="font-mono font-semibold text-slate-800">{item.billCode}</span>
@@ -626,18 +679,22 @@ function Page() {
                                                     </div>
                                                 </td>
                                                 <td className="px-5 py-3.5 text-slate-600 text-xs min-w-[8rem] max-w-[24rem]">
-                                                    {item.waybillTrackingContent}
+                                                    {noStatus ? <span className="text-slate-300">—</span> : item.waybillTrackingContent}
                                                 </td>
                                                 <td className="px-5 py-3.5 text-center font-mono text-xs text-slate-500 whitespace-nowrap">
-                                                    {item.scanTime}
+                                                    {noStatus ? <span className="text-slate-300">—</span> : item.scanTime}
                                                 </td>
                                                 <td className="px-5 py-3.5 text-center font-mono text-xs text-slate-600">
-                                                    {item.scanNetworkCode}
+                                                    {noStatus ? <span className="text-slate-300">—</span> : item.scanNetworkCode}
                                                 </td>
                                                 <td className="px-5 py-3.5 text-center text-xs text-slate-600 max-w-[7rem]">
+                                                    {noStatus ? (
+                                                        <span className="text-slate-300">—</span>
+                                                    ) : (
                                                         <span className="truncate block" title={item.scanByName === "机器人" ? "Đang chuyển hoàn" : item.scanByName}>
                                                             {item.scanByName === "机器人" ? "Đang chuyển hoàn" : item.scanByName}
                                                         </span>
+                                                    )}
                                                 </td>
                                                 <td className="px-5 py-3.5 text-center">
                                                         <span className={`px-2 py-1 rounded-md text-xs font-semibold block w-full text-center truncate ${scanTypeColor}`} title={translatedType}>
@@ -645,9 +702,13 @@ function Page() {
                                                         </span>
                                                 </td>
                                                 <td className="px-5 py-3.5 text-center">
+                                                    {noStatus ? (
+                                                        <span className="text-slate-300">—</span>
+                                                    ) : (
                                                         <span className={`px-2 py-1 rounded-full text-xs font-semibold ${statusColor}`}>
                                                             {daysStopped} ngày
                                                         </span>
+                                                    )}
                                                 </td>
                                             </tr>
                                         );

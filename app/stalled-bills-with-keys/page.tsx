@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
     Copy, Search, Filter, RotateCcw, Package,
@@ -10,7 +10,6 @@ import {
 } from 'lucide-react';
 
 import {
-    SCAN_TYPE_OPTIONS,
     ITEMS_PER_PAGE_OPTIONS,
     DEFAULT_ITEMS_PER_PAGE,
     DEFAULT_PAGE,
@@ -68,6 +67,27 @@ const FontLoader = () => (
 // ─── Constants ───────────────────────────────────────────────────────────────
 const MAX_RANGE_DAYS = 7;
 
+// ─── Các nhóm đặc biệt: đảm bảo KHÔNG đơn nào bị lọc mất ─────────────────────
+// NO_STATUS_SCAN_TYPE: đơn không lấy được status từ API
+// UNKNOWN_SCAN_TYPE:   đơn có status nhưng scanTypeName rỗng
+// NO_TERMINAL_PREFIX:  đơn không có mã đoạn
+const NO_STATUS_SCAN_TYPE = "Chưa có trạng thái";
+const UNKNOWN_SCAN_TYPE   = "Không rõ";
+const NO_TERMINAL_PREFIX  = "Không có mã đoạn";
+
+// Nhãn loại quét của 1 đơn (mỗi đơn luôn thuộc đúng 1 nhãn).
+// Có bản dịch thì hiện bản dịch, chưa có thì hiện nguyên giá trị API trả về.
+function getFilterScanType(bill: BillWithStatus): string {
+    if (bill.statusMissing) return NO_STATUS_SCAN_TYPE;
+    const raw = (bill.scanTypeName || '').trim();
+    if (!raw) return UNKNOWN_SCAN_TYPE;
+    return translateScanType(raw) || raw;
+}
+
+function getFilterPrefix(bill: BillWithTerminalCode): string {
+    return bill.terminalPrefix ? bill.terminalPrefix : NO_TERMINAL_PREFIX;
+}
+
 // ─── Helper: phân loại đơn truyền thống / đơn sàn theo tiền tố mã vận đơn ───
 function isTraditionalOrder(billCode: string): boolean {
     const prefix = (billCode || '').substring(0, 2);
@@ -108,7 +128,7 @@ type CopiedKind = 'filtered' | 'page' | 'selected' | '';
 
 // ─── Progress bar tải dữ liệu ────────────────────────────────────────────────
 function LoadProgressBar({ progress, elapsedMs }: { progress: LoadProgress; elapsedMs: number }) {
-    const pct = progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0;
+    const pct = progress.total > 0 ? Math.min(100, Math.round((progress.done / progress.total) * 100)) : 0;
 
     return (
         <div className="bg-white rounded-2xl border border-indigo-200 shadow-sm p-5 animate-fade-in">
@@ -147,6 +167,7 @@ function Page() {
     const [endTime, setEndTime]       = useState<string>((new Date()).toISOString().split('T')[0]);
     const [dateError, setDateError]   = useState<string>('');
     const [rangeClampNotice, setRangeClampNotice] = useState<string>('');
+    const [loadError, setLoadError]   = useState<string>('');
 
     const [allBills, setAllBills]                               = useState<BillData[]>([]);
     const [allBillsWithStatus, setAllBillsWithStatus]           = useState<BillWithStatus[]>([]);
@@ -180,6 +201,25 @@ function Page() {
     const [fetchDurationMs, setFetchDurationMs] = useState<number | null>(null);
     const [loadProgress, setLoadProgress]       = useState<LoadProgress | null>(null);
     const timerIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+    // ── Danh sách loại quét + mã đoạn lấy động từ dữ liệu, kèm số đơn mỗi nhóm ──
+    const { scanTypeCounts, availableScanTypes, prefixCounts } = useMemo(() => {
+        const sCounts: Record<string, number> = {};
+        const pCounts: Record<string, number> = {};
+        billsWithTerminalCode.forEach(i => {
+            const s = getFilterScanType(i);
+            sCounts[s] = (sCounts[s] || 0) + 1;
+            const p = getFilterPrefix(i);
+            pCounts[p] = (pCounts[p] || 0) + 1;
+        });
+        // Nhiều đơn nhất lên trước; "Chưa có trạng thái" luôn xuống cuối
+        const types = Object.keys(sCounts).sort((a, b) => {
+            if (a === NO_STATUS_SCAN_TYPE) return 1;
+            if (b === NO_STATUS_SCAN_TYPE) return -1;
+            return sCounts[b] - sCounts[a];
+        });
+        return { scanTypeCounts: sCounts, availableScanTypes: types, prefixCounts: pCounts };
+    }, [billsWithTerminalCode]);
 
     const totalPages   = Math.ceil(filteredBills.length / itemsPerPage);
     const startIndex   = (currentPage - 1) * itemsPerPage;
@@ -215,6 +255,12 @@ function Page() {
             return next.size === prev.size ? prev : next;
         });
     }, [filteredBills]);
+
+    // Mỗi lần tải dữ liệu mới: chọn TẤT CẢ loại quét có trong dữ liệu
+    // để chắc chắn không đơn nào bị ẩn mặc định.
+    useEffect(() => {
+        if (availableScanTypes.length > 0) setSelectedScanTypes([...availableScanTypes]);
+    }, [availableScanTypes]);
 
     // Dọn timer khi unmount
     useEffect(() => {
@@ -255,6 +301,7 @@ function Page() {
         if (!validation.isValid) { setDateError(validation.error); return; }
 
         setLoading(true); setLoadingTerminalCodes(true);
+        setLoadError('');
         setLoadProgress(null);
         setFetchDurationMs(null);
         setElapsedMs(0);
@@ -273,15 +320,21 @@ function Page() {
             setAllBills(data.allBills);
             setAllBillsWithStatus(data.billsWithStatus);
             setBillsWithTerminalCode(data.billsWithTerminalCodes);
+
+            // Danh sách mã đoạn: các mã thật (sắp xếp) + nhóm "Không có mã đoạn" nếu có đơn thiếu mã đoạn
             const prefixes = Array.from(new Set(
                 data.billsWithTerminalCodes.map(b => b.terminalPrefix).filter(p => p?.length > 0)
             )).sort();
-            setAvailableTerminalPrefixes(prefixes);
-            setSelectedTerminalPrefixes(prefixes);
+            const hasNoTerminal = data.billsWithTerminalCodes.some(b => !b.terminalPrefix);
+            const allPrefixGroups = hasNoTerminal ? [...prefixes, NO_TERMINAL_PREFIX] : prefixes;
+            setAvailableTerminalPrefixes(allPrefixGroups);
+            setSelectedTerminalPrefixes(allPrefixGroups);
+            // Loại quét: được chọn mặc định bởi effect theo availableScanTypes
         } catch {
             setAllBills([]); setAllBillsWithStatus([]);
             setBillsWithTerminalCode([]); setAvailableTerminalPrefixes([]);
             setSelectedTerminalPrefixes([]);
+            setLoadError('Không tải được dữ liệu. Vui lòng bấm "Lấy dữ liệu" để thử lại.');
         } finally {
             if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
             setFetchDurationMs(Date.now() - startedAt);
@@ -336,13 +389,13 @@ function Page() {
     const handleScanTypeChange     = (t: string, c: boolean) => setSelectedScanTypes(prev => c ? [...prev, t] : prev.filter(x => x !== t));
     const handleTerminalPrefixChange = (p: string, c: boolean) => setSelectedTerminalPrefixes(prev => c ? [...prev, p] : prev.filter(x => x !== p));
 
-    const selectAllScanTypes         = () => setSelectedScanTypes([...SCAN_TYPE_OPTIONS]);
+    const selectAllScanTypes         = () => setSelectedScanTypes([...availableScanTypes]);
     const deselectAllScanTypes       = () => setSelectedScanTypes([]);
     const selectAllTerminalPrefixes  = () => setSelectedTerminalPrefixes([...availableTerminalPrefixes]);
     const deselectAllTerminalPrefixes= () => setSelectedTerminalPrefixes([]);
 
     const clearFilters = () => {
-        setSelectedScanTypes([...SCAN_TYPE_OPTIONS]);
+        setSelectedScanTypes([...availableScanTypes]);
         setSelectedTerminalPrefixes([...availableTerminalPrefixes]);
         setStoppedDays(0);
         setShowTraditional(true);
@@ -354,13 +407,16 @@ function Page() {
             setFilterLoading(true);
             await new Promise(r => setTimeout(r, 100));
             let filtered = [...billsWithTerminalCode];
-            if (selectedScanTypes.length > 0)
-                filtered = filtered.filter(item => selectedScanTypes.includes(translateScanType(item.scanTypeName)));
-            else filtered = [];
-            if (selectedTerminalPrefixes.length > 0 && selectedTerminalPrefixes.length < availableTerminalPrefixes.length)
-                filtered = filtered.filter(item => selectedTerminalPrefixes.includes(item.terminalPrefix));
+
+            // Loại quét (mỗi đơn luôn thuộc đúng 1 nhóm)
+            filtered = filtered.filter(item => selectedScanTypes.includes(getFilterScanType(item)));
+
+            // Mã đoạn (đơn không có mã đoạn thuộc nhóm "Không có mã đoạn")
+            filtered = filtered.filter(item => selectedTerminalPrefixes.includes(getFilterPrefix(item)));
+
             if (stoppedDays > 0)
-                filtered = filtered.filter(item => calculateStoppedDays(item.scanTime) >= stoppedDays);
+                filtered = filtered.filter(item => !item.statusMissing && calculateStoppedDays(item.scanTime) >= stoppedDays);
+
             // Filter đơn truyền thống / đơn sàn
             filtered = filtered.filter(item => {
                 const trad = isTraditionalOrder(item.billCode);
@@ -374,19 +430,15 @@ function Page() {
         applyFilters();
     }, [billsWithTerminalCode, selectedScanTypes, selectedTerminalPrefixes, stoppedDays, showTraditional, showEcommerce]);
 
-    useEffect(() => {
-        if (billsWithTerminalCode.length > 0 && selectedScanTypes.length === 0)
-            setSelectedScanTypes([...SCAN_TYPE_OPTIONS]);
-    }, [billsWithTerminalCode]);
-
     const goToPage     = (p: number) => setCurrentPage(Math.max(1, Math.min(p, totalPages)));
     const goToPrevPage = () => { if (currentPage > 1) setCurrentPage(currentPage - 1); };
     const goToNextPage = () => { if (currentPage < totalPages) setCurrentPage(currentPage + 1); };
 
     const hasData = billsWithTerminalCode.length > 0;
 
-    const traditionalCount = billsWithTerminalCode.filter(i => isTraditionalOrder(i.billCode)).length;
-    const ecommerceCount   = billsWithTerminalCode.length - traditionalCount;
+    const traditionalCount   = billsWithTerminalCode.filter(i => isTraditionalOrder(i.billCode)).length;
+    const ecommerceCount     = billsWithTerminalCode.length - traditionalCount;
+    const missingStatusCount = billsWithTerminalCode.filter(i => i.statusMissing).length;
 
     const copyBtnClass = (active: boolean) =>
         `flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
@@ -423,7 +475,7 @@ function Page() {
                         {hasData && (
                             <div className="flex items-center gap-2">
                                 <span className="text-xs font-semibold text-slate-500 bg-slate-100 border border-slate-200 px-2.5 py-1 rounded-full">
-                                    {filteredBills.length} / {allBills.length} đơn
+                                    {filteredBills.length} / {billsWithTerminalCode.length} đơn
                                 </span>
                                 {filterLoading && <div className="w-3.5 h-3.5 border-2 border-indigo-300 border-t-indigo-600 rounded-full animate-spin" />}
                             </div>
@@ -443,7 +495,6 @@ function Page() {
                             </span>
                         </div>
                         <div className="p-6">
-                            {/* items-end: 3 cột luôn thẳng hàng ở đáy; thông báo lỗi đặt absolute nên không đẩy nút xuống */}
                             <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-end">
                                 <div>
                                     <label className="block text-xs font-bold text-slate-500 uppercase tracking-wide mb-1.5">Ngày bắt đầu</label>
@@ -490,6 +541,12 @@ function Page() {
                                     Lần tải gần nhất mất {formatElapsed(fetchDurationMs)}
                                 </p>
                             )}
+                            {!loading && loadError && (
+                                <p className="flex items-center gap-1.5 text-xs text-red-500 font-medium mt-3">
+                                    <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />
+                                    {loadError}
+                                </p>
+                            )}
                         </div>
                     </div>
 
@@ -509,17 +566,28 @@ function Page() {
                         )
                     )}
 
+                    {/* ── Cảnh báo: có đơn chưa lấy được status ── */}
+                    {!loading && missingStatusCount > 0 && (
+                        <div className="bg-amber-50 border border-amber-200 rounded-xl px-5 py-3 flex items-center gap-2 text-sm text-amber-700 animate-fade-in">
+                            <AlertCircle className="w-4 h-4 flex-shrink-0" />
+                            <span>
+                                Có <b>{missingStatusCount}</b> đơn chưa lấy được trạng thái từ hệ thống (vẫn hiển thị trong bảng,
+                                nhóm "{NO_STATUS_SCAN_TYPE}"). Bấm "Lấy dữ liệu" lại để thử tải bổ sung.
+                            </span>
+                        </div>
+                    )}
+
                     {/* ── Stats ── */}
                     {allBills.length > 0 && hasData && (
                         <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
                             {[
-                                { label: "Tổng đơn hàng", value: allBills.length, icon: Package, color: "bg-blue-50 border-blue-100 text-blue-600", iconColor: "text-blue-400" },
+                                { label: "Tổng đơn hàng", value: billsWithTerminalCode.length, icon: Package, color: "bg-blue-50 border-blue-100 text-blue-600", iconColor: "text-blue-400" },
                                 { label: "Sau lọc", value: filteredBills.length, icon: CheckCircle, color: "bg-emerald-50 border-emerald-100 text-emerald-600", iconColor: "text-emerald-400" },
-                                { label: "Mã đoạn", value: availableTerminalPrefixes.length, icon: Filter, color: "bg-violet-50 border-violet-100 text-violet-600", iconColor: "text-violet-400" },
+                                { label: "Mã đoạn", value: availableTerminalPrefixes.filter(p => p !== NO_TERMINAL_PREFIX).length, icon: Filter, color: "bg-violet-50 border-violet-100 text-violet-600", iconColor: "text-violet-400" },
                                 { label: "Trang hiện tại", value: `${currentPage}/${totalPages}`, icon: ChevronRight, color: "bg-indigo-50 border-indigo-100 text-indigo-600", iconColor: "text-indigo-400" },
                                 {
                                     label: "Dừng hành trình", icon: AlertCircle,
-                                    value: stoppedDays > 0 ? filteredBills.filter(i => calculateStoppedDays(i.scanTime) >= stoppedDays).length : 0,
+                                    value: stoppedDays > 0 ? filteredBills.filter(i => !i.statusMissing && calculateStoppedDays(i.scanTime) >= stoppedDays).length : 0,
                                     color: "bg-orange-50 border-orange-100 text-orange-600", iconColor: "text-orange-400"
                                 },
                             ].map(({ label, value, icon: Icon, color, iconColor }) => (
@@ -621,7 +689,9 @@ function Page() {
                                                        onChange={e => handleTerminalPrefixChange(prefix, e.target.checked)}
                                                        className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
                                                 />
-                                                <span className="text-xs font-mono font-semibold text-slate-700 select-none">{prefix}</span>
+                                                <span className={`text-xs select-none ${prefix === NO_TERMINAL_PREFIX ? 'text-slate-600' : 'font-mono font-semibold text-slate-700'}`}>
+                                                    {prefix} <span className="text-slate-400 font-normal">({prefixCounts[prefix] || 0})</span>
+                                                </span>
                                             </label>
                                         ))}
                                     </div>
@@ -630,7 +700,7 @@ function Page() {
                                     </p>
                                 </div>
 
-                                {/* Scan type filter */}
+                                {/* Scan type filter (động theo dữ liệu) */}
                                 <div className="bg-blue-50 border border-blue-100 rounded-xl p-5">
                                     <div className="flex items-center justify-between mb-4">
                                         <div className="flex items-center gap-2">
@@ -648,19 +718,21 @@ function Page() {
                                         </div>
                                     </div>
                                     <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2">
-                                        {SCAN_TYPE_OPTIONS.map(scanType => (
+                                        {availableScanTypes.map(scanType => (
                                             <label key={scanType} className="flex items-center gap-2 px-3 py-2 bg-white rounded-lg border border-blue-100 hover:border-blue-300 cursor-pointer transition-all">
                                                 <input type="checkbox"
                                                        checked={selectedScanTypes.includes(scanType)}
                                                        onChange={e => handleScanTypeChange(scanType, e.target.checked)}
                                                        className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                                                 />
-                                                <span className="text-xs text-slate-700 select-none">{scanType}</span>
+                                                <span className="text-xs text-slate-700 select-none">
+                                                    {scanType} <span className="text-slate-400">({scanTypeCounts[scanType] || 0})</span>
+                                                </span>
                                             </label>
                                         ))}
                                     </div>
                                     <p className="text-xs text-blue-600 font-semibold mt-3">
-                                        Hiển thị: {selectedScanTypes.length}/{SCAN_TYPE_OPTIONS.length} loại quét
+                                        Hiển thị: {selectedScanTypes.length}/{availableScanTypes.length} loại quét
                                     </p>
                                 </div>
                             </div>
@@ -766,14 +838,16 @@ function Page() {
                                     </thead>
                                     <tbody className="divide-y divide-slate-100">
                                     {currentBills.map((item, index) => {
-                                        const daysStopped    = calculateStoppedDays(item.scanTime);
+                                        const noStatus       = !!item.statusMissing;
+                                        const daysStopped    = noStatus ? 0 : calculateStoppedDays(item.scanTime);
                                         const statusColor    = getStatusColor(daysStopped);
-                                        const translatedType = translateScanType(item.scanTypeName);
-                                        const scanTypeColor  = getScanTypeColor(translatedType);
+                                        // Dùng cùng nhãn với bộ lọc để bảng và bộ lọc luôn khớp nhau
+                                        const translatedType = getFilterScanType(item);
+                                        const scanTypeColor  = noStatus ? 'bg-slate-100 text-slate-500' : getScanTypeColor(translatedType);
                                         const isSelected     = selectedBillCodes.has(item.billCode);
 
                                         return (
-                                            <tr key={index} className={`transition-colors ${isSelected ? 'bg-indigo-50/60' : 'hover:bg-slate-50/80'}`}>
+                                            <tr key={`${item.billCode}-${startIndex + index}`} className={`transition-colors ${isSelected ? 'bg-indigo-50/60' : 'hover:bg-slate-50/80'}`}>
                                                 <td className="pl-5 pr-2 py-3.5">
                                                     <input type="checkbox"
                                                            checked={isSelected}
@@ -797,18 +871,22 @@ function Page() {
                                                     </div>
                                                 </td>
                                                 <td className="px-5 py-3.5 text-slate-600 text-xs min-w-[8rem] max-w-[24rem]">
-                                                    {item.waybillTrackingContent}
+                                                    {noStatus ? <span className="text-slate-300">—</span> : item.waybillTrackingContent}
                                                 </td>
                                                 <td className="px-5 py-3.5 text-center font-mono text-xs text-slate-500 whitespace-nowrap">
-                                                    {item.scanTime}
+                                                    {noStatus ? <span className="text-slate-300">—</span> : item.scanTime}
                                                 </td>
                                                 <td className="px-5 py-3.5 text-center font-mono text-xs text-slate-600">
-                                                    {item.scanNetworkCode}
+                                                    {noStatus ? <span className="text-slate-300">—</span> : item.scanNetworkCode}
                                                 </td>
                                                 <td className="px-5 py-3.5 text-center text-xs text-slate-600 max-w-[7rem]">
+                                                    {noStatus ? (
+                                                        <span className="text-slate-300">—</span>
+                                                    ) : (
                                                         <span className="truncate block" title={item.scanByName === "机器人" ? "Đang chuyển hoàn" : item.scanByName}>
                                                             {item.scanByName === "机器人" ? "Đang chuyển hoàn" : item.scanByName}
                                                         </span>
+                                                    )}
                                                 </td>
                                                 <td className="px-5 py-3.5 text-center">
                                                         <span className={`px-2 py-1 rounded-md text-xs font-semibold block w-full text-center truncate ${scanTypeColor}`} title={translatedType}>
@@ -835,9 +913,13 @@ function Page() {
                                                     )}
                                                 </td>
                                                 <td className="px-5 py-3.5 text-center">
+                                                    {noStatus ? (
+                                                        <span className="text-slate-300">—</span>
+                                                    ) : (
                                                         <span className={`px-2 py-1 rounded-full text-xs font-semibold ${statusColor}`}>
                                                             {daysStopped} ngày
                                                         </span>
+                                                    )}
                                                 </td>
                                             </tr>
                                         );
