@@ -264,7 +264,7 @@ export default function DailyReportSection() {
         // ✅ Tỷ lệ nhận kiện thành công — punctuality_platform_pick_total
         // Lấy field ageingPickWinRate từ records[0]
         axios.post(
-            "https://jmsgw.jtexpress.vn/businessindicator/bigdataReport/detail/punctuality_platform_pick_total",
+            "https://jmsgw.jtexpress.vn/businessindicator/bigdataReport/detail/punctuality_platform_pick_total_bigdata",
             {
                 current:           1,
                 size:              20,
