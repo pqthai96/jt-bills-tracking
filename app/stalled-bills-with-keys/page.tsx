@@ -32,6 +32,7 @@ import {
     type BillWithTerminalCode
 } from "@/api-client/apiService";
 import {NETWORK_CODE_STORAGE_KEY} from "@/lib/networkCode";
+import NetworkColumnFilter from "@/components/stalled-bills/network-column-filter";
 
 // ─── Font loader ──────────────────────────────────────────────────────────────
 const FontLoader = () => (
@@ -86,6 +87,13 @@ function getFilterScanType(bill: BillWithStatus): string {
 
 function getFilterPrefix(bill: BillWithTerminalCode): string {
     return bill.terminalPrefix ? bill.terminalPrefix : NO_TERMINAL_PREFIX;
+}
+
+const NO_NETWORK = "Không có BC";
+
+function getFilterNetwork(bill: BillWithStatus): string {
+    if (bill.statusMissing) return NO_NETWORK;
+    return (bill.scanNetworkCode || '').trim() || NO_NETWORK;
 }
 
 // ─── Helper: phân loại đơn truyền thống / đơn sàn theo tiền tố mã vận đơn ───
@@ -220,6 +228,21 @@ function Page() {
         });
         return { scanTypeCounts: sCounts, availableScanTypes: types, prefixCounts: pCounts };
     }, [billsWithTerminalCode]);
+
+    const [selectedNetworks, setSelectedNetworks] = useState<string[]>([]);
+
+    const { networkCounts, availableNetworks } = useMemo(() => {
+        const counts: Record<string, number> = {};
+        billsWithTerminalCode.forEach(i => {
+            const n = getFilterNetwork(i);
+            counts[n] = (counts[n] || 0) + 1;
+        });
+        const list = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
+        return { networkCounts: counts, availableNetworks: list };
+    }, [billsWithTerminalCode]);
+
+    // Dữ liệu mới: mặc định chọn tất cả BC
+    useEffect(() => { setSelectedNetworks(availableNetworks); }, [availableNetworks]);
 
     const totalPages   = Math.ceil(filteredBills.length / itemsPerPage);
     const startIndex   = (currentPage - 1) * itemsPerPage;
@@ -398,6 +421,7 @@ function Page() {
         setSelectedScanTypes([...availableScanTypes]);
         setSelectedTerminalPrefixes([...availableTerminalPrefixes]);
         setStoppedDays(0);
+        setSelectedNetworks([...availableNetworks]);
         setShowTraditional(true);
         setShowEcommerce(true);
     };
@@ -424,11 +448,12 @@ function Page() {
                 if (!trad && !showEcommerce) return false;
                 return true;
             });
+            filtered = filtered.filter(item => selectedNetworks.includes(getFilterNetwork(item)));
             setFilteredBills(filtered);
             setFilterLoading(false);
         };
         applyFilters();
-    }, [billsWithTerminalCode, selectedScanTypes, selectedTerminalPrefixes, stoppedDays, showTraditional, showEcommerce]);
+    }, [billsWithTerminalCode, selectedScanTypes, selectedTerminalPrefixes, selectedNetworks, stoppedDays, showTraditional, showEcommerce]);
 
     const goToPage     = (p: number) => setCurrentPage(Math.max(1, Math.min(p, totalPages)));
     const goToPrevPage = () => { if (currentPage > 1) setCurrentPage(currentPage - 1); };
@@ -832,7 +857,18 @@ function Page() {
                                             </div>
                                         </th>
                                         {["Trạng thái hiện tại", "Thời gian thao tác", "BC thao tác", "Người thao tác", "Loại quét cuối", "Mã đoạn", "Số ngày dừng"].map(h => (
-                                            <th key={h} className="px-5 py-3.5 text-left text-xs font-bold text-slate-500 uppercase tracking-wider whitespace-nowrap">{h}</th>
+                                            <th key={h} className="px-5 py-3.5 text-left text-xs font-bold text-slate-500 uppercase tracking-wider whitespace-nowrap"><div className="flex items-center gap-1.5">
+                                                    {h}
+                                                    {h === "BC thao tác" && (
+                                                        <NetworkColumnFilter
+                                                            options={availableNetworks}
+                                                            counts={networkCounts}
+                                                            selected={selectedNetworks}
+                                                            onChange={setSelectedNetworks}
+                                                        />
+                                                    )}
+                                                </div>
+                                            </th>
                                         ))}
                                     </tr>
                                     </thead>

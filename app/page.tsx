@@ -5,7 +5,7 @@ import {useRouter} from "next/navigation";
 import {
     AlertCircle, Search, Copy, Truck, Package, FileText,
     CheckCircle, XCircle, Loader2, Eye, Key, Printer,
-    Shield, Zap, Warehouse, BarChart2, RotateCcw, Network
+    Shield, Zap, Warehouse, BarChart2, RotateCcw, Network, Tag
 } from "lucide-react";
 import {NETWORK_CODES, NETWORK_CODE_STORAGE_KEY} from "@/lib/networkCode";
 
@@ -144,6 +144,17 @@ const NAV_ITEMS = [
         border: "border-pink-100",
         hoverBorder: "hover:border-pink-300",
         hoverBg: "hover:bg-pink-50/80",
+    },
+    {
+        href: "/print-package",
+        label: "In tem bao (028M08 only)",
+        icon: Tag,
+        bg: "bg-lime-50",
+        iconBg: "bg-lime-100",
+        iconColor: "text-lime-600",
+        border: "border-lime-100",
+        hoverBorder: "hover:border-lime-300",
+        hoverBg: "hover:bg-lime-50/80",
     },
 ];
 
@@ -553,9 +564,9 @@ export default function Home() {
                             ))}
                         </div>
 
-                        {/* Hàng 4: 2 nút */}
-                        <div className="grid grid-cols-2 gap-3">
-                            {NAV_ITEMS.slice(8, 10).map(item => (
+                        {/* Hàng 4: 3 nút */}
+                        <div className="grid grid-cols-3 gap-3">
+                            {NAV_ITEMS.slice(8, 11).map(item => (
                                 <NavCard key={item.href} item={item} enabled={isReady} onNavigate={handleNavigate}/>
                             ))}
                         </div>
